@@ -16,6 +16,7 @@ import budgetsRoutes from './routes/budgets.js';
 import transactionsRoutes from './routes/transactions.js';
 import analyticsRoutes from './routes/analytics.js';
 import plaidRoutes from './routes/plaid.js';
+import categoriesRoutes from './routes/categories.js';
 //initialize express app
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -45,6 +46,7 @@ app.use('/api/me', authRequired, meRoutes);
 app.use('/api/budgets', authRequired, budgetsRoutes);
 app.use('/api/transactions', authRequired, transactionsRoutes);
 app.use('/api/analytics', authRequired, analyticsRoutes);
+app.use('/api/categories', authRequired, categoriesRoutes);
 app.use('/api/plaid', authRequired, plaidRoutes);
 //error handlers
 app.use(csrfErrorHandler);

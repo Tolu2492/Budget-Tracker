@@ -5,7 +5,7 @@
   if cookie exists, look up session in DB and attach req.user
  */
 import {getDb} from '../db/connection.js';
-import {nanoid} from 'nanoid';
+import {newId} from '../utils/id.js';
 
 const cookieName = 'bt_session';
 
@@ -63,7 +63,7 @@ export function authRequired(req, res, next) {
  //creates a session row and sets the session cookie
 export async function createSession(res, userId) {
   const db = getDb();
-  const sid = nanoid();
+  const sid = newId();
 
   const createdAt = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 14).toISOString(); //14 days
