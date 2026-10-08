@@ -1,123 +1,234 @@
 import express from 'express';
-import {nanoid} from 'nanoid';
+import {newId} from '../utils/id.js';
 import {getDb} from '../db/connection.js';
-import {txCreateSchema, paginationSchema, monthQuerySchema} from '../validation/schemas.js';
+import {normalizeMerchantKey} from '../lib/categorization.js';
+import {
+  txCreateSchema,
+  txCategoryUpdateSchema,
+  paginationSchema,
+  monthQuerySchema,
+} from '../validation/schemas.js';
 
 const router = express.Router();
-//helper functions to convert between amount and cents
-function centsFromAmount(amount) {return Math.round(Number(amount) * 100);}
-function amountFromCents(cents) {return cents / 100;}
 
-router.get('/', async (req, res, next) => {
+function centsFromAmount(amount) {
+  return Math.round(Number(amount) * 100);
+}
+function amountFromCents(cents) {
+  return Number(cents || 0) / 100;
+}
+
+async function getCategory(db, categoryId) {
+  return db.get(
+    `SELECT id, display_name, kind, budgetable FROM master_categories WHERE id = ?`,
+    [categoryId]
+  );
+}
+
+// Convert a transaction database row into the API response format.
+function rowToTransaction(row) {
+  return {
+    ...row,
+    amount: amountFromCents(row.amount_cents),
+    budgetable: Boolean(row.budgetable),
+  };
+}
+
+// Return the current user's transactions with optional month and category filters.
+router.get('/', async function (req, res, next) {
   try {
     const {limit, offset} = paginationSchema.parse(req.query);
     const {month} = monthQuerySchema.parse(req.query);
-    const db = getDb();
+    let categoryId = '';
 
-    let whereMonth = "";
-    let params = [];
-    params.push(req.user.id);
-    //add month filter if provided
+    // Read and trim the optional category filter.
+    if (typeof req.query.categoryId === 'string') {
+      categoryId = req.query.categoryId.trim();
+    }
+
+    if (categoryId.length > 80) {
+      return res.status(400).json({error: 'Invalid category filter'});
+    }
+
+    const db = getDb();
+    const filters = [];
+    const params = [req.user.id];
+    // Add the selected activity month to the transaction filters.
     if (month) {
-      whereMonth = "AND substr(date,1,7) = ?";
+      filters.push('substr(t.date, 1, 7) = ?');
       params.push(month);
     }
-    params.push(limit);
-    params.push(offset);
+    // Add the selected category to the transaction filters.
+    if (categoryId) {
+      filters.push('t.category_id = ?');
+      params.push(categoryId);
+    }
+    let whereExtra = '';
+    // Combine all optional filters into the transaction query.
+    if (filters.length > 0) {
+      whereExtra = ' AND ' + filters.join(' AND ');
+    }
 
-    //fetch transactions with optional month filter
+    // Retrieve the matching transactions and category information.
     const rows = await db.all(
-      `SELECT id, date, name, category, amount_cents, source, created_at
-       FROM transactions
-       WHERE user_id = ? ${whereMonth}
-       ORDER BY date DESC, created_at DESC
+      `SELECT t.id, t.date, t.name, t.merchant_name, t.merchant_key,
+              t.category_id, mc.display_name AS category, mc.kind AS category_kind,
+              mc.budgetable, t.amount_cents, t.source, t.category_source,
+              t.plaid_primary, t.plaid_detailed, t.plaid_confidence,
+              t.plaid_category_version, t.created_at, t.updated_at
+       FROM transactions t
+       JOIN master_categories mc ON mc.id = t.category_id
+       WHERE t.user_id = ?${whereExtra}
+       ORDER BY t.date DESC, t.created_at DESC
        LIMIT ? OFFSET ?`,
+      [...params, limit, offset]
+    );
+
+    // Count all matching transactions for pagination.
+    const totalRow = await db.get(
+      `SELECT COUNT(*) AS count
+       FROM transactions t
+       WHERE t.user_id = ?${whereExtra}`,
       params
     );
-    //get total count for pages
-    let countParams = [];
-    countParams.push(req.user.id);
-    if (month) {
-      countParams.push(month);
-    }
-    const totalRow = await db.get(
-      `SELECT COUNT(*) as count
-      FROM transactions
-      WHERE user_id = ? ${whereMonth}`,
-      countParams
-    );
 
-    //return paginated results
-    res.json({
+    // Return the paginated transaction results.
+    return res.json({
       total: totalRow.count,
-      items: rows.map(r => ({...r, amount: amountFromCents(r.amount_cents)})),
-      limit, offset
+      items: rows.map(rowToTransaction),
+      limit,
+      offset,
     });
-  } 
-  catch (e) {
-    if (e?.name === 'ZodError') return res.status(400).json({error: 'Invalid query', details: e.errors});
-    next(e);
+  } catch (e) {
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: 'Invalid query', details: e.errors});
+    }
+
+    return next(e);
   }
 });
-//create new transaction
-router.post('/', async (req, res, next) => {
+
+// Create a new manual transaction.
+router.post('/', async function (req, res, next) {
   try {
     const body = txCreateSchema.parse(req.body);
     const db = getDb();
-    const id = nanoid();
-    const now = new Date().toISOString();
-    //insert transaction
-    await db.run(
-      `INSERT INTO transactions (id, user_id, date, name, category, amount_cents, source, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'manual', ?)`,
-      [id, req.user.id, body.date, body.name, body.category, centsFromAmount(body.amount), now]
-    );
-    //return created transaction
-    res.status(201).json({id, ...body, source: 'manual', created_at: now});
-  }
-  catch (e) {
-    if (e?.name === 'ZodError') return res.status(400).json({error: 'Invalid input', details: e.errors});
-    next(e);
-  }
-});
-//delete transaction
-router.delete('/:id', async (req, res, next) => {
-  try {
-    const db = getDb();
-    const result = await db.run('DELETE FROM transactions WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
-    //check if any row was deleted
-    if (result.changes === 0) return res.status(404).json({error: 'Not found'});
-    res.json({ok: true});
-  } 
-  catch (e) {
-    next(e);
-  }
-});
-//import mock transactions for testing
-router.post('/import/mock', async (req, res, next) => {
-  try {
-    const db = getDb();
-    const isoNow = new Date().toISOString();
-    //sample transactions
-    const sample = [
-      {date: '2026-01-02', name: 'Publix', category: 'Groceries', amount: 54.23},
-      {date: '2026-01-03', name: 'Chipotle', category: 'Dining', amount: 13.48},
-      {date: '2026-01-04', name: 'Shell Gas', category: 'Transport', amount: 42.11},
-      {date: '2026-01-06', name: 'Spotify', category: 'Subscriptions', amount: 11.99},
-      {date: '2026-01-07', name: 'Amazon', category: 'Shopping', amount: 27.62},
-    ];
-    //insert sample transactions
-    for (const tx of sample) {
-      await db.run(
-        `INSERT INTO transactions (id, user_id, date, name, category, amount_cents, source, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'mock', ?)`,
-        [nanoid(), req.user.id, tx.date, tx.name, tx.category, Math.round(tx.amount * 100), isoNow]
-      );
+    const category = await getCategory(db, body.category_id);
+    if (!category) {
+      return res.status(400).json({error: 'Unknown category'});
     }
-    res.json({ok: true, imported: sample.length});
-  } 
-  catch (e) {
-    next(e);
+
+    const id = newId();
+    const now = new Date().toISOString();
+    const merchantKey = normalizeMerchantKey(body.name);
+
+    // Store the manually entered transaction.
+    await db.run(
+      `INSERT INTO transactions (
+         id, user_id, date, name, merchant_name, merchant_key, category_id,
+         amount_cents, source, category_source, external_id,
+         plaid_primary, plaid_detailed, plaid_confidence, plaid_category_version,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+      [
+        id,
+        req.user.id,
+        body.date,
+        body.name,
+        body.name,
+        merchantKey,
+        category.id,
+        centsFromAmount(body.amount),
+        now,
+        now,
+      ]
+    );
+
+    // Return the newly created transaction.
+    return res.status(201).json({
+      id,
+      ...body,
+      category: category.display_name,
+      category_kind: category.kind,
+      budgetable: Boolean(category.budgetable),
+      merchant_name: body.name,
+      source: 'manual',
+      category_source: 'manual',
+      created_at: now,
+      updated_at: now,
+    });
+  } catch (e) {
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: 'Invalid input', details: e.errors});
+    }
+
+    return next(e);
+  }
+});
+
+// Change the category assigned to an existing transaction.
+router.patch('/:id/category', async function (req, res, next) {
+  try {
+    const body = txCategoryUpdateSchema.parse(req.body);
+    const db = getDb();
+
+    // Verify that the transaction exists and belongs to the current user.
+    const tx = await db.get(
+      `SELECT id FROM transactions WHERE id = ? AND user_id = ?`,
+      [req.params.id, req.user.id]
+    );
+    if (!tx) {
+      return res.status(404).json({error: 'Transaction not found'});
+    }
+
+    const category = await getCategory(db, body.category_id);
+    if (!category) {
+      return res.status(400).json({error: 'Unknown category'});
+    }
+    const now = new Date().toISOString();
+
+    // Store the category change as a user override.
+    await db.run(
+      `UPDATE transactions
+       SET category_id = ?, category_source = 'user_override', updated_at = ?
+       WHERE id = ? AND user_id = ?`,
+      [category.id, now, req.params.id, req.user.id]
+    );
+
+    // Return the updated category information.
+    return res.json({
+      ok: true,
+      category_id: category.id,
+      category: category.display_name,
+      category_kind: category.kind,
+      budgetable: Boolean(category.budgetable),
+      category_source: 'user_override',
+    });
+  } catch (e) {
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: 'Invalid input', details: e.errors});
+    }
+
+    return next(e);
+  }
+});
+
+// Delete a transaction owned by the current user.
+router.delete('/:id', async function (req, res, next) {
+  try {
+    const db = getDb();
+    // Delete the transaction only if it belongs to the current user.
+    const result = await db.run(
+      'DELETE FROM transactions WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+
+    if (result.changes === 0) {
+      return res.status(404).json({error: 'Not found'});
+    }
+    return res.json({ok: true});
+  } catch (e) {
+    return next(e);
   }
 });
 

@@ -1,6 +1,6 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
-import {nanoid} from 'nanoid';
+import {newId} from '../utils/id.js';
 import {getDb} from '../db/connection.js';
 import {createSession, destroySession} from '../middleware/auth.js';
 import {registerSchema, loginSchema} from '../validation/schemas.js';
@@ -13,11 +13,13 @@ router.post('/register', async (req, res, next) => {
     const db = getDb();
     //check if email already in use
     const existing = await db.get('SELECT id FROM users WHERE email = ?', [body.email.toLowerCase()]);
-    if (existing) return res.status(409).json({error: 'Email already in use'});
+    if (existing) {
+      return res.status(409).json({error: 'Email already in use'});
+    }
     
     //hash password and insert user
     const hash = await bcrypt.hash(body.password, 12);
-    const id = nanoid();
+    const id = newId();
     await db.run(
       'INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)',
       [id, body.email.toLowerCase(), hash, new Date().toISOString()]
@@ -28,7 +30,9 @@ router.post('/register', async (req, res, next) => {
   } 
   catch (e) {
     //handle validation errors
-    if (e?.name === 'ZodError') return res.status(400).json({error: 'Invalid input', details: e.errors});
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: 'Invalid input', details: e.errors});
+    }
     next(e);
   }
 });
@@ -40,16 +44,22 @@ router.post('/login', async (req, res, next) => {
     const db = getDb();
     //find user by email
     const user = await db.get('SELECT id, email, password_hash FROM users WHERE email = ?', [body.email.toLowerCase()]);
-    if (!user) return res.status(401).json({error: 'Invalid credentials' });
+    if (!user) {
+      return res.status(401).json({error: 'Invalid credentials' });
+    }
     //compare password hash
     const ok = await bcrypt.compare(body.password, user.password_hash);
-    if (!ok) return res.status(401).json({error: 'Invalid credentials' });
+    if (!ok) {
+      return res.status(401).json({error: 'Invalid credentials' });
+    }
     //create session
     await createSession(res, user.id);
     res.json({ok: true, user: {id: user.id, email: user.email}});
   } 
   catch (e) {
-    if (e?.name === 'ZodError') return res.status(400).json({error: 'Invalid input', details: e.errors});
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: 'Invalid input', details: e.errors});
+    }
     next(e);
   }
 });

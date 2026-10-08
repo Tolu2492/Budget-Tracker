@@ -1,126 +1,207 @@
 import express from 'express';
-import {nanoid} from 'nanoid';
+import {newId} from '../utils/id.js';
 import {getDb} from '../db/connection.js';
 import {budgetCreateSchema, budgetUpdateSchema, monthQuerySchema} from '../validation/schemas.js';
 
 const router = express.Router();
-//helper functions to convert between amount and cents
-function centsFromAmount(amount) {return Math.round(Number(amount) * 100);}
-function amountFromCents(cents) {return cents / 100;}
-//get budgets filtered by month if provided
-router.get('/', async (req, res, next) => {
+
+function centsFromAmount(amount) {
+  return Math.round(Number(amount) * 100);
+}
+
+function amountFromCents(cents) {
+  return Number(cents || 0) / 100;
+}
+
+// Retrieve a category only if it can be used for budgeting.
+async function requireBudgetableCategory(db, categoryId) {
+  const category = await db.get(
+    `SELECT id, display_name FROM master_categories WHERE id = ? AND budgetable = 1`,
+    [categoryId]
+  );
+
+  return category;
+}
+
+router.get('/', async function (req, res, next) {
   try {
     const {month} = monthQuerySchema.parse(req.query);
     const db = getDb();
-    //fetch budgets 
-    let whereMonth = '';
-    let params = [req.user.id];
+    const params = [req.user.id];
+    let monthSql = '';
 
+    // Add a month condition when a specific month is requested.
     if (month) {
-      whereMonth = ' AND month = ?';
+      monthSql = ' AND b.month = ?';
       params.push(month);
     }
 
     const rows = await db.all(
-      `SELECT id, month, name, amount_cents, category, created_at, updated_at
-      FROM budgets
-      WHERE user_id = ?${whereMonth}
-      ORDER BY month DESC, category ASC`,
+      `SELECT b.id, b.month, b.category_id, mc.display_name AS category,
+              b.amount_cents, b.created_at, b.updated_at
+       FROM budgets b
+       JOIN master_categories mc ON mc.id = b.category_id
+       WHERE b.user_id = ?${monthSql}
+       ORDER BY b.month DESC, mc.sort_order ASC`,
       params
     );
 
-    //map to output format
-    res.json(rows.map(r => ({...r, name: r.category, amount: amountFromCents(r.amount_cents)})));
-  } 
-  catch (e) {
-    if (e?.name === 'ZodError') return res.status(400).json({error: 'Invalid query', details: e.errors});
-    next(e);
+    // Convert each stored budget amount from cents into dollars.
+    return res.json(rows.map(function (row) {
+      return {...row, amount: amountFromCents(row.amount_cents)};
+    }));
+  } catch (e) {
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: 'Invalid query', details: e.errors});
+    }
+
+    return next(e);
   }
 });
-//create new budget
-router.post('/', async (req, res, next) => {
+
+// Create a new monthly budget.
+router.post('/', async function (req, res, next) {
   try {
     const body = budgetCreateSchema.parse(req.body);
     const db = getDb();
-    const id = nanoid();
+
+    // Confirm that the selected category supports budgeting.
+    const category = await requireBudgetableCategory(db, body.category_id);
+
+    if (!category) {
+      return res.status(400).json({error: 'Choose a budgetable category'});
+    }
+
+    const id = newId();
     const now = new Date().toISOString();
-    //insert budget
+
+    // Store the new budget using cents for the monetary value.
     await db.run(
-      `INSERT INTO budgets (id, user_id, month, name, amount_cents, category, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, req.user.id, body.month, body.category, centsFromAmount(body.amount), body.category, now, now]
+      `INSERT INTO budgets (id, user_id, month, category_id, amount_cents, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [id, req.user.id, body.month, category.id, centsFromAmount(body.amount), now, now]
     );
-    //return created budget
-    res.status(201).json({id, month: body.month, category: body.category, name: body.category, amount: body.amount, created_at: now, updated_at: now});
-  } 
-  catch (e) {
-    //handle validation errors
-    if (e?.name === 'ZodError') return res.status(400).json({error: 'Invalid input', details: e.errors});
-    const msg = String(e?.message || e);
-    //handle unique constraint violation
-    if (msg.includes('UNIQUE')) return res.status(409).json({error: 'Budget already exists for that month/category'});
-    next(e);
+
+    // Return the newly created budget.
+    return res.status(201).json({
+      id,
+      month: body.month,
+      category_id: category.id,
+      category: category.display_name,
+      amount: body.amount,
+      created_at: now,
+      updated_at: now,
+    });
+  } catch (e) {
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: 'Invalid input', details: e.errors});
+    }
+
+    // Convert the thrown error into a string for database error checks.
+    const message = String(e?.message || e);
+
+    // Prevent duplicate budgets for the same month and category.
+    if (message.includes('UNIQUE')) {
+      return res.status(409).json({error: 'Budget already exists for that month/category'});
+    }
+
+    return next(e);
   }
 });
 
-//update existing budget
-router.put('/:id', async (req, res, next) => {
+// Update an existing budget owned by the current user.
+router.put('/:id', async function (req, res, next) {
   try {
     const body = budgetUpdateSchema.parse(req.body);
     const db = getDb();
-    //fetch existing budget
-    const existing = await db.get('SELECT * FROM budgets WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
-    if (!existing) return res.status(404).json({error: 'Not found'});
-    //apply partial updates
-    const patch = {};
-    //month
-    if (body.month !== undefined && body.month !== null) {
-      patch.month = body.month;
-    } 
-    else {
-      patch.month = existing.month;
+
+    const existing = await db.get(
+      'SELECT * FROM budgets WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+
+    if (!existing) {
+      return res.status(404).json({error: 'Not found'});
     }
-    //category
-    if (body.category !== undefined && body.category !== null) {
-      patch.category = body.category;
-    } 
-    else {
-      patch.category = existing.category;
+
+    // Keep the existing category unless a replacement is supplied.
+    let categoryId = existing.category_id;
+
+    if (body.category_id !== undefined) {
+      // Verify that the replacement category can be used for budgeting.
+      const category = await requireBudgetableCategory(db, body.category_id);
+
+      if (!category) {
+        return res.status(400).json({error: 'Choose a budgetable category'});
+      }
+
+      categoryId = category.id;
     }
-    //amount
+
+    // Keep the existing month unless a replacement month is supplied.
+    const month = body.month ?? existing.month;
+
+    // Keep the existing amount unless a replacement amount is supplied.
+    let amountCents = existing.amount_cents;
+
     if (body.amount !== undefined) {
-      patch.amount_cents = centsFromAmount(body.amount);
-    } 
-    else {
-      patch.amount_cents = existing.amount_cents;
+      amountCents = centsFromAmount(body.amount);
     }
 
     const now = new Date().toISOString();
-    //update budget
+
+    // Save the updated budget values.
     await db.run(
-      `UPDATE budgets SET month = ?, category = ?, name = ?, amount_cents = ?, updated_at = ?
+      `UPDATE budgets SET month = ?, category_id = ?, amount_cents = ?, updated_at = ?
        WHERE id = ? AND user_id = ?`,
-      [patch.month, patch.category, patch.category, patch.amount_cents, now, req.params.id, req.user.id]
+      [month, categoryId, amountCents, now, req.params.id, req.user.id]
     );
-    //return updated budget
-    res.json({id: req.params.id, month: patch.month, category: patch.category, name: patch.category, amount: patch.amount_cents / 100, updated_at: now});
-  } 
-  catch (e) {
-    if (e?.name === 'ZodError') return res.status(400).json({error: 'Invalid input', details: e.errors});
-    next(e);
+
+    const category = await db.get(
+      'SELECT display_name FROM master_categories WHERE id = ?',
+      [categoryId]
+    );
+
+    return res.json({
+      id: req.params.id,
+      month,
+      category_id: categoryId,
+      category: category.display_name,
+      amount: amountFromCents(amountCents),
+      updated_at: now,
+    });
+  } catch (e) {
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: 'Invalid input', details: e.errors});
+    }
+    const message = String(e?.message || e);
+
+    if (message.includes('UNIQUE')) {
+      return res.status(409).json({error: 'Budget already exists for that month/category'});
+    }
+
+    return next(e);
   }
 });
-//delete budget
-router.delete('/:id', async (req, res, next) => {
+
+// Delete a budget owned by the current user.
+router.delete('/:id', async function (req, res, next) {
   try {
     const db = getDb();
-    const result = await db.run('DELETE FROM budgets WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
-    //check if anything was deleted
-    if (result.changes === 0) return res.status(404).json({error: 'Not found'});
-    res.json({ok: true});
-  } 
-  catch (e) {
-    next(e);
+
+    // Delete the requested budget only if it belongs to the current user.
+    const result = await db.run(
+      'DELETE FROM budgets WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+
+    if (result.changes === 0) {
+      return res.status(404).json({error: 'Not found'});
+    }
+
+    return res.json({ok: true});
+  } catch (e) {
+    return next(e);
   }
 });
 
