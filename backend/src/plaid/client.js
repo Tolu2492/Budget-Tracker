@@ -6,7 +6,12 @@ import {Configuration, PlaidApi, PlaidEnvironments} from 'plaid';
 let cachedClient = null;
 
 export function plaidEnabled() {
-  return process.env.PLAID_ENABLED === 'true';
+  // Plaid is available by default for this app unless it is explicitly disabled.
+  return String(process.env.PLAID_ENABLED || 'true').toLowerCase() !== 'false';
+}
+
+export function plaidConfigured() {
+  return Boolean(process.env.PLAID_CLIENT_ID && process.env.PLAID_SECRET);
 }
 
 export function getPlaidClient() {
@@ -25,17 +30,8 @@ export function getPlaidClient() {
     throw new Error('Plaid enabled but PLAID_CLIENT_ID / PLAID_SECRET is missing in backend/.env');
   }
 
-  let env = process.env.PLAID_ENV;
-  if (!env) {
-    env = 'sandbox';
-  }
-  env = env.toLowerCase();
-  
-  //for invalid env values default to sandbox
-  let basePath = PlaidEnvironments[env];
-  if (!basePath) {
-    basePath = PlaidEnvironments.sandbox;
-  }
+  // Bank linking is locked to Plaid Sandbox
+  const basePath = PlaidEnvironments.sandbox;
 
   const configuration = new Configuration({
     basePath: basePath,
