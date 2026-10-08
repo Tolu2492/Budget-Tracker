@@ -10,3 +10,4 @@ build/
 data/
 npm-debug.log*
 .vscode/
+frontend/dist/
