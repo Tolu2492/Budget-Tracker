@@ -1,95 +1,118 @@
 # Budget Tracker
-A full stack personal finance application for tracking spending, managing monthly budgets, and analyzing expenses by category and time period. The system supports both manual transactions and automated bank data via Plaid.
 
----
-## Features
-### Authentication & Security
-- Email/password authentication (bcrypt)
-- Server-side sessions stored in SQLite
-- Secure, httpOnly cookies
-- CSRF protection for all state changing requests
+Ledgerly is a full stack personal finance application for tracking spending, building monthly budgets, reviewing cash flow, and importing transactions through Plaid Sandbox.
 
-### Transactions
-- Manual transaction creation and deletion
-- Paginated transaction listing
-- Clear transaction type labeling:
-  - Spent
-  - Credit / Refund
-- Mock data import for testing and demos
+## Core features
 
-### Budgets
-- Monthly budgets by category (`YYYY-MM`)
+### Authentication and security
+- Email/password authentication with bcrypt
+- Server side sessions stored in SQLite
+- httpOnly session cookies
+- CSRF protection for all state-changing requests
+- Rate limiting and Helmet middleware
+
+### Shared activity month
+- Dashboard, Budgets, and Transactions share one selected activity month
+- The selected month persists across page navigation and browser refreshes
+
+### Categories
+- Permanent master category IDs instead of free-form category strings
+- Expense, income, and transfer category types
+- Only expense categories can be budgeted
+- Budget/category drill-down uses category IDs rather than display name matching
+
+### Plaid PFCv2 categorization
+- Plaid Sandbox transaction sync explicitly requests PFCv2
+- All 127 detailed PFCv2 codes from the supplied taxonomy are mapped
+- All 18 PFCv2 primary categories have fallback mappings
+- Original Plaid category metadata is preserved on each imported transaction:
+  - primary category
+  - detailed category
+  - confidence level
+  - taxonomy version
+
+### Merchant rules
+- Change the category on an individual transaction
+- Create merchant rules from the Categories page
+- Future matching transactions automatically use the selected merchant category
+- Individual transaction overrides are preserved during later Plaid syncs
+
+### Budget behavior
 - One budget per category per month
-- Budget usage calculation
-- Remaining balance and usage percentage per category
+- Category spending and budget usage only count positive expense outflows
+- Refunds and credits remain visible but do not count as spending
+- Income and transfers remain visible in activity but are excluded from expense budgets
+- Clicking a budget category opens that category's transactions for the same activity month
 
-### Analytics Dashboard
-- Monthly spending totals (last 6 months)
-- Category level spending breakdown
-- Budget usage visualization
-- Spent only analytics model:
-  - Credits/refunds remain visible in transactions
-  - Credits/refunds are excluded from analytics and budgets
+### Analytics
+- Six month spending trend
+- Spending by category
+- Budget utilization and remaining amounts
+- Separate income and transfer totals
 
-### Plaid Integration
-- Plaid Link (Sandbox / Production)
-- Bank account linking
-- Incremental transaction sync using Plaid cursors
-- Plaid can be enabled or disabled via .env (`PLAID_ENABLED=true|false`)
-- Application functions fully without Plaid enabled
+### Plaid Sandbox
+- Plaid Link can be opened from the Bank connections card
+- Sandbox credentials stay on the backend
+- No real financial institution credentials are required
+- The app is intentionally locked to Plaid Sandbox
 
----
-## Tech Stack
+## Tech stack
+
 ### Backend
 - Node.js
 - Express
 - SQLite
 - Plaid API
 - bcrypt
--  CSRF-CSRF
+- Zod
+- csrf-csrf
 
 ### Frontend
-- React (Vite)
+- React
+- Vite
+- React Router
 - Fetch API with CSRF handling
-- Client-side page numbering
 
----
-## Architecture
-### Session Based Auth
-- Sessions stored server side in SQLite
-- Random session IDs stored in httpOnly cookies
-- Immediate session invalidation after logout
+## Requirements
 
-### CSRF Protection
-- Cookie based CSRF tokens
-- Used on POST, PUT, and DELETE requests
-- Clean 403 handling for invalid tokens
+- Node.js 24.15 or newer (Node 24 LTS recommended)
+- npm 11 or newer
 
-### Database Design
-- SQLite configured with:
-  - `foreign_keys = ON`
-  - `journal_mode = WAL`
-  - `busy_timeout` to prevent lock errors
-- Seperate base schema and evolving features (e.g Plaid support)
+## Backend setup
 
-### Spent vs Credit Rules
-- Transactions store raw signed amounts
-- Budgets and analytics operate on outflows only
-- Prevents refunds or credits from distorting spending metrics
+From `backend`:
 
----
-## Local Startup
-### Backend
 ```bash
-cd backend
 cp .env.example .env
 npm install
-npm run db:migrate
+npm run db:reset
 npm run dev
 ```
-### Frontend
+
+`npm run db:reset` deletes the local SQLite database and rebuilds it using the current schema and PFCv2 category mappings.
+
+You can also apply migrations without deleting the existing database:
+
 ```bash
-cd frontend
+npm run db:migrate
+```
+
+## Frontend startup
+
+From `frontend`:
+
+```bash
 npm install
 npm run dev
+```
+
+## Plaid Sandbox setup
+
+Create `backend/.env` from `.env.example` and set:
+
+```env
+PLAID_ENABLED=true
+PLAID_ENV=sandbox
+PLAID_CLIENT_ID=your_plaid_client_id
+PLAID_SECRET=your_plaid_sandbox_secret
 ```
